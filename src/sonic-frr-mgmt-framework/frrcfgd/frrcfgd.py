@@ -1858,7 +1858,7 @@ class BGPConfigDaemon:
                          (['dad-max-moves',
                             'dad-time'],                                 '{no:no-prefix}dup-addr-detection max-moves {} time {}'),
                          ('dad-freeze',                                   '{no:no-prefix}dup-addr-detection freeze {}'),
-                         ('route-distinguisher',                         '{no:no-prefix}rd {}'),
+                         ('use_es_l3nhg',                                '{no:no-prefix}use-es-l3nhg', ['true', 'false', True]),
                          ('import-rts',                                  '{no:no-prefix}route-target import {}', hdl_import_list),
                          ('export-rts',                                  '{no:no-prefix}route-target export {}', hdl_export_list),
                          ('import_vrf',                                 '{no:no-prefix}import vrf {}'),
@@ -2667,14 +2667,15 @@ class BGPConfigDaemon:
             dval.op = CachedDataWithOp.OP_DELETE
         return True
 
-    def __cleanup_nbr_cache(self, vrf, nbr):
-        nbr_key = ExtConfigDBConnector.get_table_key('BGP_NEIGHBOR',
+    def __cleanup_nbr_cache(self, vrf, nbr, is_peer_grp = False):
+        table = 'BGP_PEER_GROUP' if is_peer_grp else 'BGP_NEIGHBOR'
+        nbr_key = ExtConfigDBConnector.get_table_key(table,
                                             self.config_db.serialize_key((vrf, nbr)))
         self.table_data_cache.pop(nbr_key, None)
-        for af in ['ipv4', 'ipv6']:
-            nbr_af_key = ExtConfigDBConnector.get_table_key('BGP_NEIGHBOR_AF',
-                                                self.config_db.serialize_key((vrf, nbr, af + '_unicast')))
-            self.table_data_cache.pop(nbr_af_key, None)
+        af_key_prefix = ExtConfigDBConnector.get_table_key(table + '_AF',
+                                            self.config_db.serialize_key((vrf, nbr))) + '|'
+        for af_key in [key for key in self.table_data_cache if key.startswith(af_key_prefix)]:
+            del(self.table_data_cache[af_key])
 
     def __delete_vrf_neighbor(self, vrf, peer, data, is_peer_grp):
         if is_peer_grp:
@@ -2687,7 +2688,7 @@ class BGPConfigDaemon:
                         peer_grp.ref_nbrs.remove(peer)
             if not self.__peer_is_ip(peer) and vrf in self.bgp_intf_nbr and peer in self.bgp_intf_nbr[vrf]:
                 self.bgp_intf_nbr[vrf].remove(peer)
-        self.__cleanup_nbr_cache(vrf, peer)
+        self.__cleanup_nbr_cache(vrf, peer, is_peer_grp)
         for dkey, dval in data.items():
             # bypass cache update because cache entry was removed
             dval.status = CachedDataWithOp.STAT_SUCC
@@ -2746,9 +2747,9 @@ class BGPConfigDaemon:
     @staticmethod
     def __nbr_impl_action(data, peer, is_pg):
         if is_pg:
-            chk_attrs = ['asn']
+            chk_attrs = ['asn', 'peer_type']
         elif BGPConfigDaemon.__peer_is_ip(peer):
-            chk_attrs = ['asn', 'peer_group_name']
+            chk_attrs = ['asn', 'peer_type', 'peer_group_name']
         else:
             chk_attrs = ['peer_group_name']
         for attr in chk_attrs:
@@ -2977,8 +2978,10 @@ class BGPConfigDaemon:
                 cmd_prefix = ['configure terminal',
                               'router bgp {} vrf {}'.format(local_asn, vrf),
                               'address-family {} {}'.format(af, ip_type)]
-                if not key_map.run_command(self, table, data, cmd_prefix):
+                rd_ok = af != 'l2vpn' or self.__set_evpn_rd(table, data, cmd_prefix)
+                if not key_map.run_command(self, table, data, cmd_prefix) or not rd_ok:
                     syslog.syslog(syslog.LOG_ERR, 'failed running BGP global AF config command')
+                    self.tmp_cache_key = ''
                     continue
                 self.tmp_cache_key = ''
             elif table == 'BGP_GLOBALS_LISTEN_PREFIX':
@@ -3048,6 +3051,9 @@ class BGPConfigDaemon:
                             self.__apply_dep_vrf_table(vrf, 'BGP_GLOBALS_LISTEN_PREFIX', match = match_pg)
                             match_nbr = lambda data: data.get('peer_group_name', None) == key
                             self.__apply_dep_vrf_table(vrf, 'BGP_NEIGHBOR', match = match_nbr)
+                            for af in ['ipv4_unicast', 'ipv6_unicast', 'l2vpn_evpn']:
+                                syslog.syslog(syslog.LOG_DEBUG, 'apply attributes to FRR for vrf %s peer_group %s af %s' % (vrf, key, af))
+                                self.__apply_dep_vrf_table(vrf, 'BGP_PEER_GROUP_AF', key, af)
                         else:
                             for af in ['ipv4_unicast', 'ipv6_unicast']:
                                 syslog.syslog(syslog.LOG_DEBUG, 'apply attributes to FRR for vrf %s neighbor %s af %s' % (vrf, key, af))
@@ -3263,7 +3269,7 @@ class BGPConfigDaemon:
                        '-c', 'router bgp {} vrf {}'.format(local_asn, vrf),
                        '-c', 'address-family {} {}'.format(af, ip_type),
                        '-c', '{}route-target {} {}'.format(nostr, data['route-target-type'].data, rt)]
-                cache_tbl_key = 'BGP_GLOBALS_EVPN_RT&&{}|L2VPN_EVPN|{}'.format(vrf, rt)
+                cache_tbl_key = 'BGP_GLOBALS_EVPN_RT&&{}|{}|{}'.format(vrf, af_type, rt)
                 if not del_table and cache_tbl_key in self.table_data_cache.keys():
                     new_rttype = data['route-target-type'].data
                     cache_tbl_data = self.table_data_cache[cache_tbl_key]
@@ -3290,7 +3296,7 @@ class BGPConfigDaemon:
                        '-c', 'address-family {} {}'.format(af, ip_type),
                        '-c', 'vni {}'.format(vni),
                        '-c', '{}route-target {} {}'.format(nostr, data['route-target-type'].data, rt)]
-                cache_tbl_key = 'BGP_GLOBALS_EVPN_VNI_RT&&{}|L2VPN_EVPN|{}|{}'.format(vrf, vni, rt)
+                cache_tbl_key = 'BGP_GLOBALS_EVPN_VNI_RT&&{}|{}|{}|{}'.format(vrf, af_type, vni, rt)
                 if not del_table and cache_tbl_key in self.table_data_cache.keys():
                     new_rttype = data['route-target-type'].data
                     cache_tbl_data = self.table_data_cache[cache_tbl_key]
@@ -4053,6 +4059,35 @@ class BGPConfigDaemon:
                     syslog.syslog(syslog.LOG_ERR, 'failed running ip igmp interface config command')
                     continue
 
+
+    def __set_evpn_rd(self, table, data, cmd_prefix):
+        # evpn_rd and route-distinguisher both map to FRR 'rd', and under l2vpn evpn a
+        # 'no rd <value>' that doesn't match the configured RD is rejected, so apply the
+        # effective RD once.
+        fields = ('evpn_rd', 'route-distinguisher')
+        if not any(f in data and data[f].op != CachedDataWithOp.OP_NONE for f in fields):
+            return True
+        cached = self.table_data_cache.get(self.tmp_cache_key, {})
+        old_rd = cached.get('evpn_rd', cached.get('route-distinguisher'))
+        new_rd = next((data[f].data for f in fields
+                       if f in data and data[f].op != CachedDataWithOp.OP_DELETE), None)
+        command = None
+        if new_rd is not None and new_rd != old_rd:
+            command = 'rd {}'.format(new_rd)
+        elif new_rd is None and old_rd is not None:
+            command = 'no rd {}'.format(old_rd)
+        success = True
+        if command is not None:
+            cmd = ['vtysh']
+            for pfx in cmd_prefix + [command]:
+                cmd += ['-c', pfx]
+            success = self.__run_command(table, cmd)
+            if not success:
+                syslog.syslog(syslog.LOG_ERR, 'failed running EVPN rd command: {}'.format(command))
+        for f in fields:
+            if f in data:
+                data[f].status = CachedDataWithOp.STAT_SUCC if success else CachedDataWithOp.STAT_FAIL
+        return success
 
     def __add_op_to_data(self, table_key, data, comb_attr_list):
         cached_data = self.table_data_cache.setdefault(table_key, {})

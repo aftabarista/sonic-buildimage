@@ -2,6 +2,8 @@ import copy
 import re
 from unittest.mock import MagicMock, NonCallableMagicMock, patch
 
+import pytest
+
 def mock_is_vrf_name_valid(name):
     return (isinstance(name, str) and name not in ('.', '..') and
             re.fullmatch(r'[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}', name) is not None)
@@ -478,6 +480,127 @@ def test_bgp_neighbor_description_injection(run_cmd):
                 "injection payload not found as literal arg: {}".format(cmd)
 
 
+# Regression tests for BGP peer-group handling in `config load` event order
+
+class PeerGroupHarness:
+    """BGPConfigDaemon wired to a dict-backed CONFIG_DB and to a fake bgpd.
+
+    get_table(), get_entry() and serialize_key() stand in for the CONFIG_DB reads
+    frrcfgd does when it re-applies dependent rows. run_command() stands in for
+    g_run_command(): it records every vtysh command and, like bgpd's "% Configure
+    the peer-group first", rejects any command that refers to peer-group PG while
+    PG does not exist. The tests use no other peer-group name."""
+
+    def __init__(self, run_cmd):
+        from frrcfgd.frrcfgd import BGPConfigDaemon
+
+        self.rows = {}  # CONFIG_DB content: {table: {key: data}}
+        self.sent = []  # last '-c' argument of every vtysh call
+        self.failed = []  # the rejected ones among them
+        self.peer_group_exists = False
+
+        self.daemon = BGPConfigDaemon()
+        self.daemon.config_db.serialize_key = self.serialize_key
+        self.daemon.config_db.get_table = self.get_table
+        self.daemon.config_db.get_entry = self.get_entry
+        self.handlers = dict(self.daemon.table_handler_list)
+        run_cmd.side_effect = self.run_command
+
+        self.load([('BGP_GLOBALS', 'default', {'local_asn': '100'})])  # neighbor commands need this
+
+    @staticmethod
+    def serialize_key(key):
+        if isinstance(key, tuple):
+            key = '|'.join(key)
+        return key
+
+    def get_table(self, table):
+        return {
+            tuple(key.split('|')): copy.deepcopy(data)
+            for key, data in self.rows.get(table, {}).items()
+        }
+
+    def get_entry(self, table, key):
+        # a missing row is None, like ExtConfigDBConnector.raw_to_typed()
+        return copy.deepcopy(self.rows.get(table, {}).get(self.serialize_key(key)))
+
+    def run_command(self, _table, command, *_args):
+        success = True
+        match cmd := command[-1]:
+            case 'neighbor PG peer-group':
+                self.peer_group_exists = True
+            case 'no neighbor PG':
+                self.peer_group_exists = False
+            case _ if 'PG' in cmd.split():
+                success = self.peer_group_exists
+
+        self.sent.append(cmd)
+        if not success:
+            self.failed.append(cmd)
+        return success
+
+    def load(self, rows):
+        """Like `config load`: write all rows first, then deliver the events in
+        table/key order. A row with data None is a delete."""
+        for table, key, data in rows:
+            if data is None:
+                self.rows.get(table, {}).pop(key, None)
+            else:
+                self.rows.setdefault(table, {})[key] = data
+        for table, key, data in sorted(rows, key=lambda row: row[:2]):
+            data = copy.deepcopy(data)
+            self.handlers[table](table, key, data)
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_bgp_peer_group_delete_and_readd(run_cmd):
+    """Regression test: deleting a peer-group must evict its BGP_PEER_GROUP and
+    BGP_PEER_GROUP_AF rows from the cache, so that re-adding the same rows sends
+    `remote-as` and the address-family config to bgpd again."""
+
+    peer_group_rows = [
+        ('BGP_PEER_GROUP', 'default|PG', {'peer_type': 'external'}),
+        ('BGP_PEER_GROUP_AF', 'default|PG|ipv4_unicast', {'admin_status': 'true'}),
+        ('BGP_PEER_GROUP_AF', 'default|PG|ipv6_unicast', {'admin_status': 'true'}),
+    ]
+
+    harness = PeerGroupHarness(run_cmd)
+    harness.load(peer_group_rows)
+    assert 'neighbor PG remote-as external' in harness.sent
+    assert harness.sent.count('neighbor PG activate') == 2
+
+    # the AF rows leave the cache together with the group, so their delete events
+    # send no `no neighbor PG activate` to a group that is already gone
+    harness.sent.clear()
+    harness.load([(table, key, None) for table, key, _ in peer_group_rows])
+    assert harness.sent == ['no neighbor PG']
+
+    harness.sent.clear()
+    harness.load(peer_group_rows)
+    assert 'neighbor PG remote-as external' in harness.sent
+    assert harness.sent.count('neighbor PG activate') == 2
+    assert harness.failed == []
+
+@pytest.mark.parametrize('peer', ['Ethernet0', '10.0.0.1'])
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_bgp_neighbor_before_peer_group(run_cmd, peer):
+    """Regression test: a neighbor processed before its peer-group exists is rejected
+    by bgpd and must be re-applied when the BGP_PEER_GROUP row arrives, also for a
+    peer-group defined by `peer_type` instead of `asn`."""
+
+    harness = PeerGroupHarness(run_cmd)
+    bind_cmd = f'neighbor {peer} peer-group PG'
+    harness.load([('BGP_NEIGHBOR', 'default|' + peer, {'peer_group_name': 'PG'})])
+    assert harness.failed == [bind_cmd]
+
+    harness.sent.clear()
+    harness.failed.clear()
+    harness.load([('BGP_PEER_GROUP', 'default|PG', {'peer_type': 'external'})])
+    assert bind_cmd in harness.sent
+    assert harness.failed == []
+
+
 def test_bgp_confederation_template():
     """Verify bgpd.conf.db.j2 renders 'bgp confederation identifier/peers'
     from BGP_GLOBALS, and emits nothing when confed is not configured."""
@@ -529,3 +652,116 @@ def test_bgp_confederation_template():
         BGP_GLOBALS={'default': {'local_asn': '65100'}}
     )
     assert 'bgp confederation' not in result
+
+
+evpn_af_data = [
+        CmdMapTestInfo('BGP_GLOBALS', 'default', {'local_asn': 100},
+                       conf_bgp_dft_cmd('default', 100), False, conf_no_bgp_cmd('default', 100), None, None, None),
+        CmdMapTestInfo('BGP_GLOBALS_AF', 'default|l2vpn_evpn', {'use_es_l3nhg': 'false'},
+                       conf_bgp_af_cmd('default', 100, 'l2vpn') + ['no use-es-l3nhg'], False,
+                       conf_bgp_af_cmd('default', 100, 'l2vpn') + ['use-es-l3nhg']),
+        CmdMapTestInfo('BGP_GLOBALS_AF', 'default|l2vpn_evpn', {'evpn_rd': '10.0.0.1:101'},
+                       conf_bgp_af_cmd('default', 100, 'l2vpn') + ['{}rd 10.0.0.1:101'], ignore_tail=None),
+        CmdMapTestInfo('BGP_GLOBALS_AF', 'default|l2vpn_evpn', {'flooding': 'disable'},
+                       conf_bgp_af_cmd('default', 100, 'l2vpn') + ['{}flooding disable']),
+]
+
+def test_bgp_evpn_af():
+    data_set_del_test(evpn_af_data)
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+@pytest.mark.parametrize('steps', [
+    # evpn_rd takes priority over route-distinguisher, as in the boot template.
+    [({'route-distinguisher': '10.0.0.1:1'}, 'rd 10.0.0.1:1'),
+     ({'route-distinguisher': '10.0.0.1:1', 'evpn_rd': '10.0.0.2:2'}, 'rd 10.0.0.2:2'),
+     ({'route-distinguisher': '10.0.0.1:1'}, 'rd 10.0.0.1:1'),
+     ({}, 'no rd 10.0.0.1:1')],
+    [({'evpn_rd': '10.0.0.2:2'}, 'rd 10.0.0.2:2'),
+     ({'evpn_rd': '10.0.0.2:2', 'route-distinguisher': '10.0.0.1:1'}, None),
+     ({}, 'no rd 10.0.0.2:2')],
+    [({'evpn_rd': '10.0.0.2:2'}, 'rd 10.0.0.2:2'),
+     ({'route-distinguisher': '10.0.0.1:1'}, 'rd 10.0.0.1:1'),
+     ({'evpn_rd': '10.0.0.3:3'}, 'rd 10.0.0.3:3')],
+])
+def test_bgp_evpn_rd_transitions(run_cmd, steps):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+    run_cmd.return_value = True
+    daemon = BGPConfigDaemon()
+    hdlr = dict(daemon.table_handler_list)
+    hdlr['BGP_GLOBALS']('BGP_GLOBALS', 'default', {'local_asn': '100'})
+    for row, expected in steps:
+        run_cmd.reset_mock()
+        hdlr['BGP_GLOBALS_AF']('BGP_GLOBALS_AF', 'default|l2vpn_evpn', dict(row) or None)
+        rd_cmds = [call[0][1][-1] for call in run_cmd.call_args_list
+                   if call[0][1][-1].startswith(('rd ', 'no rd '))]
+        assert rd_cmds == ([expected] if expected else []), (row, rd_cmds)
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_bgp_evpn_rd_failure_keeps_other_fields(run_cmd):
+    """A rejected rd doesn't stop the other fields of the same row."""
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+    run_cmd.side_effect = lambda table, cmd, *args, **kwargs: not cmd[-1].startswith('rd ')
+    daemon = BGPConfigDaemon()
+    hdlr = dict(daemon.table_handler_list)
+    hdlr['BGP_GLOBALS']('BGP_GLOBALS', 'default', {'local_asn': '100'})
+    run_cmd.reset_mock()
+    hdlr['BGP_GLOBALS_AF']('BGP_GLOBALS_AF', 'default|l2vpn_evpn',
+                           {'evpn_rd': '10.0.0.1:1', 'advertise-all-vni': 'true'})
+    last = [call[0][1][-1] for call in run_cmd.call_args_list]
+    assert 'rd 10.0.0.1:1' in last and 'advertise-all-vni' in last
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_bgp_rd_ignored_outside_evpn(run_cmd):
+    """RD fields on a non-EVPN row (YANG refuses them) send no rd command."""
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+    run_cmd.return_value = True
+    daemon = BGPConfigDaemon()
+    hdlr = dict(daemon.table_handler_list)
+    hdlr['BGP_GLOBALS']('BGP_GLOBALS', 'default', {'local_asn': '100'})
+    run_cmd.reset_mock()
+    hdlr['BGP_GLOBALS_AF']('BGP_GLOBALS_AF', 'default|ipv4_unicast', {'evpn_rd': '10.0.0.1:1'})
+    assert not [c for c in run_cmd.call_args_list if c[0][1][-1].startswith(('rd ', 'no rd '))]
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+@pytest.mark.parametrize('table, key, prefix', [
+    ('BGP_GLOBALS_EVPN_RT', 'default|l2vpn_evpn|65001:100', []),
+    ('BGP_GLOBALS_EVPN_VNI_RT', 'default|l2vpn_evpn|100|65001:100', ['vni 100']),
+])
+def test_bgp_evpn_rt_type_change(run_cmd, table, key, prefix):
+    """Changing route-target-type removes the direction that is no longer set."""
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+    run_cmd.return_value = True
+    daemon = BGPConfigDaemon()
+    hdlr = dict(daemon.table_handler_list)
+    hdlr['BGP_GLOBALS']('BGP_GLOBALS', 'default', {'local_asn': '100'})
+    hdlr[table](table, key, {'route-target-type': 'both'})
+    run_cmd.reset_mock()
+    hdlr[table](table, key, {'route-target-type': 'export'})
+    cmds = [arg for c in run_cmd.call_args_list for arg in c[0][1][1:] if arg != '-c']
+    assert cmds == (['configure terminal', 'router bgp 100 vrf default', 'address-family l2vpn evpn'] + prefix +
+                    ['route-target export 65001:100', 'no route-target import 65001:100'])
+
+@pytest.mark.parametrize('af_val, expected, unexpected', [
+    ({'evpn_rd': '10.0.0.2:2', 'route-distinguisher': '10.0.0.1:1'}, ['rd 10.0.0.2:2'], ['rd 10.0.0.1:1']),
+    ({'route-distinguisher': '10.0.0.1:1'}, ['rd 10.0.0.1:1'], []),
+    ({'use_es_l3nhg': 'false', 'flooding': 'disable'}, ['no use-es-l3nhg', 'flooding disable'], []),
+    ({'use_es_l3nhg': 'true'}, [], ['use-es-l3nhg']),
+    ({'dad-enabled': 'false'}, ['no dup-addr-detection'], []),
+    ({'dad-enabled': 'true', 'dad-max-moves': '5', 'dad-time': '180'},
+     ['dup-addr-detection max-moves 5 time 180'], ['no dup-addr-detection']),
+])
+def test_bgp_evpn_template(af_val, expected, unexpected):
+    import os
+    from jinja2 import Environment, FileSystemLoader
+    template_dir = os.path.join(os.path.dirname(__file__), '..', 'templates', 'bgpd')
+    env = Environment(loader=FileSystemLoader(template_dir))
+    out = env.get_template('bgpd.conf.db.addr_family.evpn.j2').render(af_val=af_val)
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    for line in expected:
+        assert line in lines, out
+    for line in unexpected:
+        assert line not in lines, out
